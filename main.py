@@ -1,31 +1,38 @@
 #!/usr/bin/env python3
-"""Quiet Climb Radar — breakout shortlist for one weekly snapshot.
+"""Quiet Climb Radar — pick the small games most likely to break out.
 
-Reads $MAKEFUN_INPUT_DIR/<id>.in, writes $MAKEFUN_OUTPUT_DIR/<id>.out as
-JSON {"ranked": [list of game ids]}. Deterministic, standard library only.
+For every weekly snapshot in $MAKEFUN_INPUT_DIR this program scores each
+eligible game (visits < 25000) with a blend of three percentile signals
+computed inside the snapshot itself:
 
-The ranking blends three percentile signals inside the snapshot:
-  * a hazard estimate (probability the recent trajectory covers the gap
-    to 100k visits within 30 days);
-  * a logistic model over the fifteen kept, standardized features from
-    stability selection (lambda=0.01, pi=0.8, B=50, seed 20261206);
-  * a heuristic track score (v23) over separate new/mature pools.
+    score = 0.4 * pct(hazard) + 0.5 * pct(z) + 0.1 * pct(track)
 
-A dead-week gate suppresses the list entirely; the list length follows
-the platform's aggregate growth regime (2 / 5 / 10 picks).
+  hazard  probability-style estimate that the recent trajectory covers the
+          remaining gap to 100k visits within 30 days (shrunk log-slope
+          projection against the platform growth rate);
+  z       linear score of a logistic model fitted offline on past breakout
+          weeks, restricted to fifteen stability-selected features of the
+          46-wide feature vector (selection lambda=0.01, pi=0.8, B=50);
+  track   a heuristic rank inside the game's own pool (brand-new games and
+          mature games are ranked separately, then merged).
+
+A quiet-week gate returns an empty list when the whole platform barely
+moves; otherwise the list length follows the platform growth regime
+(2 / 5 / 10 picks). Output is JSON {"ranked": [...]} per case, written to
+$MAKEFUN_OUTPUT_DIR. Standard library only, fully deterministic.
 """
 
 import json
 import math
 import os
+import statistics
+from collections import defaultdict
 
-# ----------------------------------------------------------------------
-# Fitted logistic constants (kept-feature subset, standardized inputs).
-# Kept positions index the 46-wide feature vector: 0..42 are the base
-# per-game features in canonical order, 43/44/45 are excess-growth
-# (cumulative, last-3-days, z-scored).
-# ----------------------------------------------------------------------
-KEPT = [0, 3, 6, 7, 8, 14, 15, 19, 24, 26, 31, 32, 40, 43, 44]
+TARGET = 100000
+ELIGIBLE_BELOW = 25000
+
+# Fitted logistic model on the kept subset of the 46-wide feature vector.
+# Kept positions: 0, 3, 6, 7, 8, 14, 15, 19, 24, 26, 31, 32, 40, 43, 44.
 CENTER = [-3.350028, -3.334926, -1.928243, 4.728957, 4.704186,
           0.521258, 1.380974, 0.65837, 0.027106, 4.704186,
           1.06101, 1.189615, 5.822653, 2.797832, 1.124412]
@@ -37,323 +44,164 @@ WEIGHTS = [0.202353, 0.252151, 0.703352, 0.289604, 0.122358,
            -0.488091, 0.575228, 0.598448, -1.202715, -1.190384]
 BIAS = -4.263518408547252
 
-TARGET = 100000
-SMALL = 25000
-GATE_G3 = 1.08
-GATE_G77 = 0.07
-REGIME_CUTS = (1.28, 1.48)
-REGIME_SIZES = (2, 5, 10)
-
+# Hazard projection constants.
 RHO, S0, TAU, H_EFF = 0.99, 0.25, 0.10, 8
 
 
-# ----------------------------------------------------------------------
-# Numeric helpers
-# ----------------------------------------------------------------------
-def _median(values):
-    vals = sorted(values)
-    n = len(vals)
+def _clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+
+def _median(xs):
+    xs = sorted(xs)
+    n = len(xs)
     if n == 0:
         return 0.0
-    mid = n // 2
-    if n % 2 == 1:
-        return vals[mid]
-    return 0.5 * (vals[mid - 1] + vals[mid])
+    return xs[n // 2] if n % 2 == 1 else 0.5 * (xs[n // 2 - 1] + xs[n // 2])
 
 
-def _clamp(x, lo, hi):
-    return lo if x < lo else (hi if x > hi else x)
-
-
-def _norm_cdf(x):
+def _phi(x):
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def _trend(ys):
-    m = len(ys)
-    if m < 3:
-        return 0.0, 0.5, 1.0
+def _log_slope(y):
+    """Least-squares slope of y over its own indices, with residual scale
+    and the slope's standard error. Returns (slope, resid_sd, se)."""
+    m = len(y)
     xm = (m - 1) / 2.0
-    ym = sum(ys) / m
-    sxx = sum((i - xm) ** 2 for i in range(m))
-    sxy = sum((i - xm) * (v - ym) for i, v in enumerate(ys))
-    slope = sxy / sxx if sxx > 0 else 0.0
-    resid = [v - (ym + slope * (i - xm)) for i, v in enumerate(ys)]
-    rsd = math.sqrt(sum(r * r for r in resid) / max(1, m - 2))
-    se = rsd / math.sqrt(sxx) if sxx > 0 else 1.0
-    return slope, rsd, se
-
-
-def _plain_slope(ys):
-    m = len(ys)
-    if m == 0:
-        return 0.0
-    xm = (m - 1) / 2.0
-    ym = sum(ys) / m
+    ym = sum(y) / m
     sxx = sum((i - xm) ** 2 for i in range(m))
     if sxx <= 0:
-        return 0.0
-    return sum((i - xm) * (v - ym) for i, v in enumerate(ys)) / sxx
+        return 0.0, 0.5, 1.0
+    sxy = sum((i - xm) * (v - ym) for i, v in enumerate(y))
+    slope = sxy / sxx
+    resid = [v - (ym + slope * (i - xm)) for i, v in enumerate(y)]
+    sd = math.sqrt(sum(r * r for r in resid) / max(1, m - 2))
+    return slope, sd, sd / math.sqrt(sxx)
 
 
-def _percentile_ranks(values):
+def _percentiles(values):
+    """Strict positional percentiles; ties keep the original order."""
     n = len(values)
     if n <= 1:
         return [0.5] * n
     order = sorted(range(n), key=lambda i: values[i])
-    ranks = [0.0] * n
+    out = [0.0] * n
     for pos, i in enumerate(order):
-        ranks[i] = pos / (n - 1)
-    return ranks
+        out[i] = pos / (n - 1)
+    return out
 
 
-# ----------------------------------------------------------------------
-# Platform aggregates
-# ----------------------------------------------------------------------
-def _platform(games):
-    head3 = sum(sum((g.get("daily_visits") or [])[:3]) for g in games)
-    tail3 = sum(sum((g.get("daily_visits") or [])[-3:]) for g in games)
-    head7 = sum(sum((g.get("daily_visits") or [])[:7]) for g in games)
-    tail7 = sum(sum((g.get("daily_visits") or [])[-7:]) for g in games)
-    g3 = (tail3 / 3.0) / max(head3 / 3.0, 1.0)
-    g77 = ((tail7 - head7) / head7) if head7 > 0 else (1.0 if tail7 > 0 else 0.0)
-    return g3, g77
+# ---------------------------------------------------------------- features
+
+def _drift_profile(games):
+    """Day-over-day drift of the established pool (visits >= 25000, full
+    14-day series): per-step median ratio and its spread, t = 1..13."""
+    pool = [g for g in games
+            if g["visits"] >= ELIGIBLE_BELOW
+            and len(g.get("daily_visits") or []) >= 14]
+    drift, spread = [], []
+    for t in range(1, 14):
+        rs = [g["daily_visits"][t] / g["daily_visits"][t - 1]
+              for g in pool if g["daily_visits"][t - 1] > 0]
+        drift.append(float(statistics.median(rs)) if rs else 1.0)
+        spread.append(float(statistics.pstdev(rs)) if len(rs) > 1 else 0.5)
+    return drift
 
 
-# ----------------------------------------------------------------------
-# Per-game 43 base features (canonical order)
-# ----------------------------------------------------------------------
-def _window_stats(daily):
-    n = len(daily)
-    head3 = sum(daily[:3])
-    tail3 = sum(daily[-3:])
-    head7 = sum(daily[:7])
-    tail7 = sum(daily[-7:])
-    return n, head3, tail3, head7, tail7
+def _excess(dv, drift):
+    """Cumulative and last-3 excess growth of one series vs the drift."""
+    total, last3 = [], []
+    for t in range(1, min(14, len(dv))):
+        if dv[t - 1] <= 0:
+            continue
+        e = dv[t] / dv[t - 1] - drift[t - 1]
+        total.append(e)
+        if t >= 11:
+            last3.append(e)
+    return sum(total), sum(last3)
 
 
-def _features(game, creator_ctx):
-    daily = game.get("daily_visits") or []
-    visits = game["visits"]
-    n, head3, tail3, head7, tail7 = _window_stats(daily)
-    mean3 = tail3 / 3.0
-    mean7 = tail7 / 7.0
-    last = daily[-1] if n else 0
-    prev = daily[-2] if n >= 2 else 0
-    days = game.get("days_since_release") or 0
+def _kept_features(g, creator_peak_l3, drift):
+    """The fifteen kept features of the 46-wide vector, in kept order."""
+    dv = g["daily_visits"]
+    n = len(dv)
+    visits = g["visits"]
     gap = TARGET - visits
+    head3 = sum(dv[:3])
+    tail3 = sum(dv[-3:])
+    mean3 = tail3 / 3.0
+    last1 = dv[-1] if n else 0
 
-    def reach(rate):
-        if gap <= 0:
-            return 0.0
-        return math.log(max(rate * 30.0, 1e-9) / gap)
+    def proj_frac(rate):
+        return math.log(max(rate * 30.0, 1e-9) / gap) if gap > 0 else 0.0
 
-    nz3 = sum(1 for x in daily[-3:] if x > 0)
-    nz7 = sum(1 for x in daily[-7:] if x > 0)
-    rate3 = tail3 / nz3 if nz3 else 0.0
-    rate7 = tail7 / nz7 if nz7 else 0.0
-    life_rate = visits / days if days > 0 else 0.0
+    pf1 = proj_frac(last1)
+    nz3 = sum(1 for x in dv[-3:] if x > 0)
+    pfa3 = proj_frac(tail3 / nz3 if nz3 else 0.0)
 
     if head3 > 0 and tail3 > 0:
-        step = (mean3 / (head3 / 3.0)) ** (1.0 / 11.0)
+        r = _clamp((mean3 / (head3 / 3.0)) ** (1.0 / 11.0), 0.90, 1.30)
     else:
-        step = 1.0
-    step = _clamp(step, 0.90, 1.30)
-    if step == 1.0:
-        proj30 = mean3 * 30.0
-    else:
-        proj30 = mean3 * step * (step ** 30 - 1.0) / (step - 1.0)
+        r = 1.0
+    proj30 = mean3 * 30.0 if r == 1.0 else mean3 * r * (r ** 30 - 1.0) / (r - 1.0)
     proj_g = math.log(max(visits + proj30, 1.0) / TARGET)
 
-    logs7 = [math.log1p(x) for x in daily[-7:]]
-    slope, resid_sd, slope_se = _trend(logs7)
-    log_slope = _clamp(_plain_slope(logs7), -0.6, 0.6)
-    if n >= 7:
-        prev4 = sum(daily[-7:-3]) / 4.0
-    elif n > 3:
-        prev4 = sum(daily[:-3]) / max(1, n - 3)
+    peak = max(dv) if dv else 0
+    fade = (mean3 / peak) if peak > 0 else 0.0
+    favshare = (g.get("favorites", 0) / visits) * 10.0 if visits > 0 else 0.0
+    session = (g.get("avg_session_min") or 0.0) / 10.0
+
+    nz_idx = [i for i, x in enumerate(dv) if x > 0]
+    if len(nz_idx) >= 2:
+        s_nz, _, _ = _log_slope([math.log1p(dv[i]) for i in nz_idx])
     else:
-        prev4 = 0.0
-    if prev4 > 0:
-        accel_raw = mean3 / prev4
+        s_nz = 0.0
+
+    m3 = sum(dv[-3:]) / min(3, n) if n else 0.0
+    if n >= 3 and dv[-3] > 0:
+        d3 = dv[-2] / dv[-3]
+    elif n >= 3 and dv[-2] > 0:
+        d3 = 2.0
     else:
-        accel_raw = 2.0 if mean3 > 0 else 0.0
-    accel = _clamp(math.log(max(accel_raw, 1e-9)), -2.0, 2.0)
+        d3 = 0.0
+    prev1 = dv[-2] if n >= 2 else 0
+    last1_prev = _clamp(last1 / max(prev1, 1), 0, 5)
 
-    peak = max(daily) if daily else 0
-    med = _median(daily)
-    total = sum(daily)
-    favshare = (game["favorites"] / visits) if visits > 0 else 0.0
+    exc_cum, exc_l3 = _excess(dv, drift)
 
-    nz_idx = [i for i, x in enumerate(daily) if x > 0]
-    n_nz = len(nz_idx)
-    first_nz = nz_idx[0] if nz_idx else n
-    if n_nz >= 2:
-        nz_slope = _plain_slope([math.log1p(daily[i]) for i in nz_idx])
-    else:
-        nz_slope = 0.0
-    m3 = tail3 / min(3, n) if n else 0.0
-    if n >= 2 and daily[-2] > 0:
-        d2 = daily[-1] / daily[-2]
-    else:
-        d2 = 2.0 if last > 0 else 0.0
-    if n >= 3 and daily[-3] > 0:
-        d3 = daily[-2] / daily[-3]
-    else:
-        d3 = 2.0 if (n >= 3 and daily[-2] > 0) else 0.0
-    peak_pos = daily.index(peak) if peak > 0 else -1
-    streak = 0
-    for x in reversed(daily):
-        if x > 0:
-            streak += 1
-        else:
-            break
-
-    siblings = creator_ctx.get(game.get("creator"))
-    count, cr_h3, cr_t3, cr_max = siblings if siblings else (0, 0.0, 0.0, 0)
-    cr_g3_raw = (cr_t3 / cr_h3) if cr_h3 > 0 else 0.0
-    if cr_h3 > 0:
-        cr_g3 = _clamp(math.log(max(cr_g3_raw, 0.05)), -3.0, 3.0)
-    else:
-        cr_g3 = 0.0
-
-    return [
-        reach(last),                                    # 0 pf1
-        reach(mean3),                                   # 1 pf3
-        reach(mean7),                                   # 2 pf7
-        reach(rate3),                                   # 3 pfa3
-        reach(rate7),                                   # 4 pfa7
-        reach(life_rate),                               # 5 pflife
-        proj_g,                                         # 6 proj_g
-        math.log1p(last),                               # 7 log_last1
-        math.log1p(mean3),                              # 8 log_mean3
-        _clamp(last / (total / n), 0, 5) if total > 0 else 0.0,   # 9 last1_ratio
-        math.log(_clamp(tail3 / head3, 0.05, 20.0)) if head3 > 0 else 0.0,   # 10 lg3
-        math.log(_clamp(tail7 / head7, 0.05, 20.0)) if head7 > 0 else 0.0,   # 11 lg7
-        log_slope,                                      # 12 logslope
-        accel,                                          # 13 accel
-        favshare * 10.0,                                # 14 favshare
-        (game.get("avg_session_min") or 0.0) / 10.0,    # 15 session
-        math.log1p(days),                               # 16 log_days
-        1.0 if 1 <= days <= 4 else 0.0,                 # 17 young
-        1.0 if head3 == 0 else 0.0,                     # 18 new_track
-        (mean3 / peak) if peak > 0 else 0.0,            # 19 fade
-        _clamp(math.log(max(peak / med, 1e-9)), -3, 3) if med > 0 else 0.0,   # 20 peak_ratio
-        slope,                                          # 21 hz_s
-        resid_sd,                                       # 22 hz_s_res
-        slope_se,                                       # 23 hz_se
-        nz_slope,                                       # 24 hz_s_nz
-        m3,                                             # 25 m3
-        math.log1p(m3),                                 # 26 log_m3
-        float(n_nz),                                    # 27 n_nz
-        float(first_nz),                                # 28 first_nz
-        float(days - n_nz),                             # 29 age_vs_nz
-        _clamp(d2, 0, 4),                               # 30 d2
-        _clamp(d3, 0, 4),                               # 31 d3
-        _clamp(last / max(prev, 1), 0, 5),              # 32 last1_prev
-        peak_pos / max(n - 1, 1),                       # 33 peak_pos
-        float(n - 1 - peak_pos),                        # 34 peak_age
-        float(streak),                                  # 35 streak
-        math.log(max(gap, 1)),                          # 36 log_gap
-        visits / float(TARGET),                         # 37 visits_frac
-        float(count),                                   # 38 cr_n
-        cr_g3,                                          # 39 cr_g3
-        math.log1p(cr_max) if count else 0.0,           # 40 cr_max_l3
-        slope * math.log1p(days),                       # 41 s_x_days
-        slope * (1.0 if head3 == 0 else 0.0),           # 42 s_x_new
-    ]
+    return [pf1, pfa3, proj_g, math.log1p(last1), math.log1p(mean3),
+            favshare, session, fade, s_nz, math.log1p(m3),
+            _clamp(d3, 0, 4), last1_prev, creator_peak_l3, exc_cum, exc_l3]
 
 
-def _creator_context(games):
-    ctx = {}
-    for g in games:
-        daily = g.get("daily_visits") or []
-        h3 = sum(daily[:3])
-        t3 = sum(daily[-3:])
-        key = g.get("creator")
-        if key in ctx:
-            count, sh, st, mx = ctx[key]
-            ctx[key] = (count + 1, sh + h3, st + t3, max(mx, t3))
-        else:
-            ctx[key] = (1, h3, t3, t3)
-    return ctx
+# ---------------------------------------------------------------- hazard
 
-
-# ----------------------------------------------------------------------
-# Excess growth vs established pool drift
-# ----------------------------------------------------------------------
-def _drift(games):
-    pool = [g for g in games
-            if g.get("visits", 0) >= SMALL
-            and len(g.get("daily_visits") or []) >= 14]
-    medians = []
-    spreads = []
-    for t in range(1, 14):
-        ratios = [g["daily_visits"][t] / g["daily_visits"][t - 1]
-                  for g in pool if g["daily_visits"][t - 1] > 0]
-        if ratios:
-            medians.append(_median(ratios))
-            mu = sum(ratios) / len(ratios)
-            var = sum((r - mu) ** 2 for r in ratios) / len(ratios)
-            spreads.append(math.sqrt(var) if len(ratios) > 1 else 0.5)
-        else:
-            medians.append(1.0)
-            spreads.append(0.5)
-    return medians, spreads
-
-
-def _excess(daily, drift, spread):
-    total = 0.0
-    late = 0.0
-    late_n = 0
-    last_t = min(13, len(daily) - 1)
-    for t in range(1, last_t + 1):
-        if daily[t - 1] <= 0:
-            continue
-        e = daily[t] / daily[t - 1] - drift[t - 1]
-        total += e
-        if t >= 11:
-            late += e
-            late_n += 1
-    sd_late = sum(spread[10:13]) / 3.0 if len(spread) >= 13 else 0.5
-    z = late / max(sd_late * math.sqrt(max(late_n, 1)), 1e-9)
-    return total, late, z
-
-
-# ----------------------------------------------------------------------
-# Hazard: crossing chance over the next 30 days
-# ----------------------------------------------------------------------
-def _crossing_chance(daily, visits, platform_slope):
-    n = len(daily)
-    recent = sum(daily[-3:]) / min(3, n) if n else 0.0
-    if recent <= 0:
+def _cross_prob(dv, visits, g_plat):
+    n = len(dv)
+    m3 = sum(dv[-3:]) / min(3, n) if n else 0.0
+    if m3 <= 0:
         return 0.0
-    slope, resid_sd, slope_se = _trend([math.log1p(x) for x in daily[-7:]])
-    w_obs = 1.0 / (slope_se ** 2 + 1e-12)
-    w_prior = 1.0 / (TAU ** 2)
-    shrunk = (slope * w_obs + platform_slope * w_prior) / (w_obs + w_prior)
-    shrunk = _clamp(shrunk, -0.6, 0.6)
-    total = 0.0
-    acc = 0.0
-    decay = 1.0
-    for _ in range(30):
-        acc += decay
-        decay *= RHO
-        total += recent * math.exp(shrunk * acc)
-    spread = math.sqrt(max(resid_sd, 0.05) ** 2 * H_EFF + S0 ** 2)
+    y = [math.log1p(x) for x in dv[-7:]]
+    if len(y) >= 3:
+        s, s_res, se = _log_slope(y)
+    else:
+        s, s_res, se = 0.0, 0.5, 1.0
+    w = 1.0 / (se ** 2 + 1e-12)
+    wp = 1.0 / (TAU ** 2)
+    s_star = _clamp((s * w + g_plat * wp) / (w + wp), -0.6, 0.6)
+    total, acc = 0.0, 0.0
+    for t in range(1, 31):
+        acc += RHO ** (t - 1)
+        total += m3 * math.exp(s_star * acc)
+    sd = math.sqrt(max(s_res, 0.05) ** 2 * H_EFF + S0 ** 2)
     gap = TARGET - visits
-    return _norm_cdf((math.log(total) - math.log(max(gap, 1.0))) / spread)
+    return _phi((math.log(total) - math.log(max(gap, 1.0))) / sd)
 
 
-# ----------------------------------------------------------------------
-# Heuristic track score (v23)
-# ----------------------------------------------------------------------
-_NEW_W = {"need": 2.0, "last3": 1.0, "favshare": 2.0, "session": 2.0}
-_MAT_W = {"growth": 2.0, "need": 2.0, "favshare": 1.0, "session": 1.0,
-          "youth": 1.0}
+# ---------------------------------------------------------------- track
 
-
-def _faded_spike(daily, tail3):
+def _is_faded_spike(daily, last3):
     if len(daily) < 4:
         return False
     peak = max(daily)
@@ -361,10 +209,10 @@ def _faded_spike(daily, tail3):
         return False
     idx = daily.index(peak)
     others = daily[:idx] + daily[idx + 1:]
-    return peak > 3.0 * max(_median(others), 1.0) and tail3 < 0.5 * peak
+    return peak > 3.0 * max(_median(others), 1.0) and last3 < 0.5 * peak
 
 
-def _isolation(daily):
+def _peak_isolation(daily):
     if len(daily) < 2:
         return 1.0
     peak = max(daily)
@@ -381,114 +229,124 @@ def _isolation(daily):
     return peak / max(_median(neigh), 1.0)
 
 
+def _track_percentiles(members, weights):
+    rank_sum = {p["id"]: 0.0 for p in members}
+    for column, weight in weights.items():
+        order = sorted(members, key=lambda p: (-p[column], p["id"]))
+        for pos, p in enumerate(order):
+            rank_sum[p["id"]] += weight * pos
+    order = sorted(members, key=lambda p: (rank_sum[p["id"]], p["id"]))
+    denom = max(len(members) - 1, 1)
+    return {p["id"]: i / denom for i, p in enumerate(order)}
+
+
+NEW_W = {"need": 2.0, "last3": 1.0, "favshare": 2.0, "session": 2.0}
+MAT_W = {"growth": 2.0, "need": 2.0, "favshare": 1.0, "session": 1.0,
+         "youth": 1.0}
+
+
 def _track_scores(games):
     pool = []
     for g in games:
         visits = g.get("visits", 0)
-        if visits >= SMALL:
+        if visits >= ELIGIBLE_BELOW:
             continue
         daily = g.get("daily_visits") or []
-        _, head3, tail3, head7, tail7 = _window_stats(daily)
-        if _faded_spike(daily, tail3):
+        f3 = sum(daily[:3])
+        l3 = sum(daily[-3:])
+        f7 = sum(daily[:7])
+        l7 = sum(daily[-7:])
+        if _is_faded_spike(daily, l3):
             continue
         room = TARGET - visits
-        need = ((tail3 / 3.0) * 30.0) / room if (tail3 > 0 and room > 0) else 0.0
+        need = ((l3 / 3.0) * 30.0) / room if (l3 > 0 and room > 0) else 0.0
         try:
             days = max(1, int(g.get("days_since_release") or 1))
         except (TypeError, ValueError):
             days = 1
         pool.append({
-            "id": str(g.get("id")),
-            "first3": head3,
-            "last3": tail3,
-            "growth": (tail7 / head7) if head7 > 0 else 0.0,
+            "id": str(g.get("id")), "first3": f3, "last3": l3,
+            "growth": (l7 / f7) if f7 > 0 else 0.0,
             "favshare": (g.get("favorites", 0) / visits) if visits > 0 else 0.0,
             "session": float(g.get("avg_session_min", 0.0)),
-            "need": need,
-            "youth": -days,
-            "isolated": _isolation(daily) > 2.0,
+            "need": need, "youth": -days,
+            "isolated": _peak_isolation(daily) > 2.0,
         })
     pct = {}
-    for is_new, weights in ((True, _NEW_W), (False, _MAT_W)):
-        members = [p for p in pool if (p["first3"] == 0) == is_new]
-        if not members:
-            continue
-        rank_sum = {p["id"]: 0.0 for p in members}
-        for column, weight in weights.items():
-            order = sorted(members, key=lambda p: (-p[column], p["id"]))
-            for pos, p in enumerate(order):
-                rank_sum[p["id"]] += weight * pos
-        order = sorted(members, key=lambda p: (rank_sum[p["id"]], p["id"]))
-        denom = max(len(members) - 1, 1)
-        for i, p in enumerate(order):
-            pct[p["id"]] = i / denom
+    for track, weights in (("new", NEW_W), ("mature", MAT_W)):
+        members = [p for p in pool if (p["first3"] == 0) == (track == "new")]
+        if members:
+            pct.update(_track_percentiles(members, weights))
     for p in pool:
         if p["isolated"]:
             pct[p["id"]] = min(1.0, pct[p["id"]] + 0.25)
     return {p["id"]: 1.0 - pct[p["id"]] for p in pool}
 
 
-# ----------------------------------------------------------------------
-# Snapshot ranking
-# ----------------------------------------------------------------------
-def rank_snapshot(games):
-    g3, g77 = _platform(games)
-    if g3 < GATE_G3 and g77 < GATE_G77:
+# ---------------------------------------------------------------- solve
+
+def solve(games):
+    f3_all = sum(sum(g.get("daily_visits", [])[:3]) for g in games)
+    l3_all = sum(sum(g.get("daily_visits", [])[-3:]) for g in games)
+    f7_all = sum(sum(g.get("daily_visits", [])[:7]) for g in games)
+    l7_all = sum(sum(g.get("daily_visits", [])[-7:]) for g in games)
+    g3 = (l3_all / 3.0) / max(f3_all / 3.0, 1.0)
+    g77 = ((l7_all - f7_all) / f7_all) if f7_all > 0 else (1.0 if l7_all > 0 else 0.0)
+    if g3 < 1.08 and g77 < 0.07:
         return []
-    eligible = [g for g in games if g.get("visits", 0) < SMALL]
-    if not eligible:
+    g_plat = math.log(max(g3, 1e-9)) / 11.0 if g3 > 0 else 0.0
+
+    elig = [g for g in games if g.get("visits", 0) < ELIGIBLE_BELOW]
+    if not elig:
         return []
-    plat_slope = math.log(max(g3, 1e-9)) / 11.0 if g3 > 0 else 0.0
-    ctx = _creator_context(games)
-    drift, spread = _drift(games)
+
+    by_creator = defaultdict(list)
+    for g in games:
+        by_creator[g.get("creator")].append(g)
+    creator_peak = {
+        c: math.log1p(max(sum(x["daily_visits"][-3:]) for x in members))
+        for c, members in by_creator.items()
+    }
+    drift = _drift_profile(games)
     track = _track_scores(games)
 
-    hazards, logits, track_vals, ids = [], [], [], []
-    for g in eligible:
-        daily = g.get("daily_visits") or []
-        feats = _features(g, ctx)
-        exc_cum, exc_l3, exc_z = _excess(daily, drift, spread)
-        wide = feats + [exc_cum, exc_l3, exc_z]
-        z = BIAS + sum(
-            WEIGHTS[j] * (wide[KEPT[j]] - CENTER[j]) / SCALE[j]
-            for j in range(len(KEPT))
-        )
-        logits.append(z)
-        hazards.append(_crossing_chance(daily, g["visits"], plat_slope))
-        track_vals.append(track.get(g["id"], -1.0))
+    ids, hazards, zs = [], [], []
+    for g in elig:
+        feats = _kept_features(g, creator_peak[g.get("creator")], drift)
+        z = BIAS + sum(WEIGHTS[j] * (feats[j] - CENTER[j]) / SCALE[j]
+                       for j in range(len(WEIGHTS)))
         ids.append(g["id"])
-
-    p_haz = _percentile_ranks(hazards)
-    p_log = _percentile_ranks(logits)
-    p_trk = _percentile_ranks(track_vals)
-    scored = [(ids[i], 0.4 * p_haz[i] + 0.5 * p_log[i] + 0.1 * p_trk[i])
+        hazards.append(_cross_prob(g["daily_visits"], g["visits"], g_plat))
+        zs.append(z)
+    ph = _percentiles(hazards)
+    pz = _percentiles(zs)
+    pt = _percentiles([track.get(i, -1.0) for i in ids])
+    scored = [(ids[i], 0.4 * ph[i] + 0.5 * pz[i] + 0.1 * pt[i])
               for i in range(len(ids))]
     scored.sort(key=lambda kv: (-kv[1], kv[0]))
-    if g3 < REGIME_CUTS[0]:
-        k = REGIME_SIZES[0]
-    elif g3 < REGIME_CUTS[1]:
-        k = REGIME_SIZES[1]
-    else:
-        k = REGIME_SIZES[2]
-    return [gid for gid, _ in scored[:k]]
+    k = 2 if g3 < 1.28 else (5 if g3 < 1.48 else 10)
+    return [game_id for game_id, _ in scored[:k]]
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
+    indir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(outdir, exist_ok=True)
+    for name in sorted(os.listdir(indir)):
         if not name.endswith(".in"):
             continue
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
+        out_path = os.path.join(outdir, name[:-3] + ".out")
         try:
-            with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
-                snapshot = json.load(fh)
-            picks = rank_snapshot(snapshot["games"])
+            with open(os.path.join(indir, name), encoding="utf-8") as fh:
+                data = json.load(fh)
+            picks = solve(data["games"])
         except Exception:
             picks = []
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": picks}) + "\n")
+        try:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                json.dump({"ranked": picks}, fh)
+        except OSError:
+            continue
 
 
 if __name__ == "__main__":
